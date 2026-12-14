@@ -65,7 +65,13 @@ BASE_DIR = os.path.dirname(
 
 THRESHOLD = 0.80
 
-SCALES = [0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.4, 1.6, 1.8, 2.0, 2.3, 2.6]
+# Масштаб подбирается автоматически (окно или полный экран, любое разрешение).
+# Сетка масштабов для шаблонов: от 0.4x до 2.6x с шагом ~3.5%.
+SCALES = [round(float(x), 3) for x in np.geomspace(0.4, 2.6, 56)]
+PRE = 0.5               # поиск идёт на картинке, уменьшенной вдвое (быстрее в 4 раза)
+SCALES_PER_FRAME = 8    # сколько новых масштабов пробуем за кадр, пока шаблон не найден
+KEEP_SCORE = 0.78       # с какого балла запоминаем найденный масштаб
+REF_WIDTH = 1852        # ширина кадра, с которого вырезано большинство шаблонов
 
 CHECK_DELAY = 0.3
 
@@ -263,42 +269,89 @@ def load_templates(paths):
     return out
 
 
+_cache = {"src": None, "small": None, "shape": None}
+_known = {}    # id(шаблона) -> масштаб, на котором он находился
+_cursor = {}   # id(шаблона) -> позиция в сетке масштабов
+LAST = {}      # id(шаблона) -> последний балл (для отладки)
+
+
+def _small(screen):
+    if _cache["shape"] != screen.shape:   # окно изменило размер -> учим масштабы заново
+        _known.clear()
+        _cursor.clear()
+        _cache["shape"] = screen.shape
+    if _cache["src"] is not screen:
+        _cache["small"] = cv2.resize(
+            screen, None, fx=PRE, fy=PRE, interpolation=cv2.INTER_AREA
+        )
+        _cache["src"] = screen
+    return _cache["small"]
+
+
+def _match(img, tpl, s):
+    t = cv2.resize(tpl, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+    th, tw = t.shape
+
+    if th < 10 or tw < 10 or th >= img.shape[0] or tw >= img.shape[1]:
+        return None
+
+    res = cv2.matchTemplate(img, t, cv2.TM_CCOEFF_NORMED)
+    _, score, _, loc = cv2.minMaxLoc(res)
+
+    return float(score), (loc[0] + tw // 2, loc[1] + th // 2)
+
+
 def find_best(screen, tpl):
-    best = (0.0, None)
+    """Возвращает (балл, (x, y) центра) лучшего совпадения шаблона."""
 
-    for s in SCALES:
+    key = id(tpl)
+    small = _small(screen)
+    known = _known.get(key)
 
-        t = cv2.resize(
-            tpl,
-            None,
-            fx=s,
-            fy=s,
-            interpolation=cv2.INTER_AREA
-        )
+    # какие масштабы пробуем в этом кадре
+    if known:
+        scales = [known * 0.97, known, known * 1.03]
+        n_new = 2
+    else:
+        scales = []
+        n_new = SCALES_PER_FRAME
 
-        th, tw = t.shape
+    if key not in _cursor:
+        # начинаем с масштабов, ожидаемых для такого размера окна
+        g = screen.shape[1] / REF_WIDTH
+        nearest = min(range(len(SCALES)), key=lambda j: abs(SCALES[j] - g))
+        _cursor[key] = (nearest - SCALES_PER_FRAME // 2) % len(SCALES)
 
-        if th >= screen.shape[0] or tw >= screen.shape[1]:
-            continue
+    i = _cursor[key]
+    scales += [SCALES[(i + k) % len(SCALES)] for k in range(n_new)]
+    _cursor[key] = (i + n_new) % len(SCALES)
 
-        res = cv2.matchTemplate(
-            screen,
-            t,
-            cv2.TM_CCOEFF_NORMED
-        )
+    # быстрый проход по уменьшенной картинке
+    best_s, best_score = None, 0.0
 
-        _, score, _, loc = cv2.minMaxLoc(res)
+    for s in scales:
+        r = _match(small, tpl, s * PRE)
 
-        if score > best[0]:
-            best = (
-                float(score),
-                (
-                    loc[0] + tw // 2,
-                    loc[1] + th // 2
-                )
-            )
+        if r and r[0] > best_score:
+            best_score, best_s = r[0], s
 
-    return best
+    result = (0.0, None)
+
+    if best_s is not None and best_score >= 0.5:
+
+        # перепроверка в полном размере с уточнением масштаба
+        for f in (0.985, 1.0, 1.015):
+            r = _match(screen, tpl, best_s * f)
+
+            if r and r[0] > result[0]:
+                result = (r[0], r[1])
+                best_s_final = best_s * f
+
+        if result[0] >= KEEP_SCORE:
+            _known[key] = best_s_final
+
+    LAST[key] = result
+    return result
 
 
 # ============================================================
@@ -545,30 +598,23 @@ def record_click(ctx, name):
 # ============================================================
 
 def debug_scores(gray, ctx):
+    """Печатает последние баллы (без повторного поиска)."""
     t = ctx["tpls"]
 
-    stage = max(
-        [
-            find_best(gray, x)[0]
-            for _, x in ctx["stages"]
-        ] or [0]
-    )
+    def last(tpl):
+        return LAST.get(id(tpl), (0.0, None))[0]
 
-    ok_score = (
-        find_best(gray, t[OK_TPL])[0]
-        if not ctx["ok_clicked"]
-        else 0.0
-    )
+    stage = max([last(x) for _, x in ctx["stages"]] or [0])
 
     return (
-        f"battle={find_best(gray, t[BATTLE_TPL])[0]:.2f} "
-        f"ready={find_best(gray, t[READY_TPL])[0]:.2f} "
-        f"next={find_best(gray, t[NEXT_TPL])[0]:.2f} "
-        f"victory={find_best(gray, t[VICTORY_TPL])[0]:.2f} "
-        f"OK={ok_score:.2f} "
+        f"battle={last(t[BATTLE_TPL]):.2f} "
+        f"ready={last(t[READY_TPL]):.2f} "
+        f"next={last(t[NEXT_TPL]):.2f} "
+        f"victory={last(t[VICTORY_TPL]):.2f} "
+        f"OK={last(t[OK_TPL]):.2f} "
         f"уровень={stage:.2f} "
-        f"вперёд={find_best(gray, t[EPISODE_TPL])[0]:.2f} "
-        f"назад={find_best(gray, ctx['flip'])[0]:.2f} "
+        f"вперёд={last(t[EPISODE_TPL]):.2f} "
+        f"назад={last(ctx['flip']):.2f} "
         f"яркость={gray.mean():.0f}"
     )
 
