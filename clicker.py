@@ -48,6 +48,9 @@ VICTORY_TPL = "victory.png"
 OK_TPL = "ok!.png"
 
 VICTORY_THRESHOLD = 0.70
+SKIP_TPL = "skip.png"             # кнопка пропуска заставки (справа вверху)
+SKIP_THRESHOLD = 0.88
+SKIP_ENABLED = True               # пропускать заставки и диалоги (в окошке есть галочка)
 READY_TPL = "ready.png"
 DEFEAT_TPL = "defeat.png"
 DEFEAT_THRESHOLD = 0.70
@@ -675,7 +678,8 @@ def make_ctx():
             VICTORY_TPL,
             DEFEAT_TPL,
             READY_TPL,
-            OK_TPL
+            OK_TPL,
+            SKIP_TPL
         ])
     )
 
@@ -796,6 +800,24 @@ def decide(gray, ctx):
         else:
             # окно пропало -> клик сработал
             ctx["ok_dismissed"] = True
+
+    # --------------------------------------------------------
+    # SKIP — пропуск заставок/диалогов
+    # --------------------------------------------------------
+
+    if SKIP_ENABLED:
+
+        score, center = find_best(
+            gray,
+            tpls[SKIP_TPL]
+        )
+
+        if score >= SKIP_THRESHOLD and center:
+            return "cutscene", (
+                SKIP_TPL,
+                score,
+                center
+            )
 
     # --------------------------------------------------------
     # VICTORY

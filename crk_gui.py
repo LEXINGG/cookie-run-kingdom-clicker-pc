@@ -14,12 +14,7 @@ import mss
 
 import clicker as c
 
-STATE_TEXT = {
-    "defeat": "поражение (жду)",
-    "victory": "победа",
-    "clear": "CLEAR / проверка OK",
-    "other": "бой / меню / карта",
-}
+STATE_TEXT = {"defeat": "поражение (жду)", "victory": "победа", "clear": "эпизод пройден (OK)", "cutscene": "заставка (пропуск)", "other": "бой / меню / карта"}
 
 
 class Bot(threading.Thread):
@@ -68,7 +63,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("CRK Clicker")
-        self.geometry("360x330")
+        self.geometry("360x360")
         self.resizable(False, False)
         self.q = queue.Queue()
         self.bot = None
@@ -89,6 +84,12 @@ class App(tk.Tk):
         ttk.Label(row, text="Клик:").pack(side="left")
         ttk.Radiobutton(row, text="в фоне", variable=self.mode_var, value="post").pack(side="left", padx=6)
         ttk.Radiobutton(row, text="обычный (быстрый)", variable=self.mode_var, value="quick").pack(side="left")
+
+        self.skip_var = tk.BooleanVar(value=c.SKIP_ENABLED)
+        ttk.Checkbutton(
+            self, text="Пропускать диалоги и заставки",
+            variable=self.skip_var, command=self.on_skip_toggle,
+        ).pack(anchor="w", padx=12, pady=2)
 
         self.btn = ttk.Button(self, text="Старт", command=self.toggle)
         self.btn.pack(fill="x", padx=12, pady=6, ipady=6)
@@ -133,6 +134,10 @@ class App(tk.Tk):
         except queue.Empty:
             pass
         self.after(200, self.poll)
+
+    def on_skip_toggle(self):
+        c.SKIP_ENABLED = self.skip_var.get()
+        self.add_log("Пропуск диалогов: " + ("включён" if c.SKIP_ENABLED else "выключен"))
 
     def toggle(self):
         if self.bot and self.bot.is_alive():

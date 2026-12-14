@@ -2,7 +2,7 @@
 from PyInstaller.utils.hooks import collect_dynamic_libs
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('arrow.png', '.'), ('arrow_fill.png', '.'), ('arrow_mask.png', '.'), ('battle.png', '.'), ('clear.png', '.'), ('defeat.png', '.'), ('next_stage.png', '.'), ('ok!.png', '.'), ('ready.png', '.'), ('stage_3-1.png', '.'), ('stage_pad.png', '.'), ('to_episode.png', '.'), ('victory.png', '.')]
+datas = [('arrow.png', '.'), ('arrow_fill.png', '.'), ('arrow_mask.png', '.'), ('battle.png', '.'), ('clear.png', '.'), ('defeat.png', '.'), ('next_stage.png', '.'), ('ok!.png', '.'), ('ready.png', '.'), ('skip.png', '.'), ('stage_3-1.png', '.'), ('stage_pad.png', '.'), ('to_episode.png', '.'), ('victory.png', '.')]
 binaries = []
 hiddenimports = []
 binaries += collect_dynamic_libs('onnxruntime')
