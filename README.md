@@ -5,10 +5,8 @@
 Цепочка: Ready! -> BATTLE! -> VICTORY -> Next Stage -> следующий уровень -> стрелка на следующий эпизод. После DEFEAT ничего не нажимает.
 
 ## Запуск
-```
 pip install -r requirements.txt
 python crk_gui.py
-```
 
 ## Сборка exe
 
