@@ -1,40 +1,14 @@
 @echo off
-setlocal
-cd /d "%~dp0"
+setlocal enabledelayedexpansion
 
-if not exist "ok!.png" goto :missing_template
-if not exist "CRK_Clicker.spec" goto :missing_spec
+pip install pyinstaller opencv-python numpy mss pyautogui pywin32
 
-python -m pip install -r requirements.txt
-if errorlevel 1 goto :error
+rem Все png вшиваются внутрь exe, рядом ничего класть не нужно
+set ADD=
+for %%f in (*.png) do if /I not "%%f"=="debug_frame.png" set ADD=!ADD! --add-data "%%f;."
 
-python -m PyInstaller --noconfirm CRK_Clicker.spec
-if errorlevel 1 goto :error
+pyinstaller --onefile --windowed --name CRK_Clicker !ADD! crk_gui.py
 
-copy /Y "*.png" "dist\" >nul
-if errorlevel 1 goto :error
-
-if not exist "dist\CRK_Clicker.exe" goto :error
-for %%F in (*.png) do if not exist "dist\%%F" goto :missing_dist_asset
-
-echo Build complete: "%~dp0dist\CRK_Clicker.exe"
-goto :end
-
-:missing_template
-echo Build failed: required template "ok!.png" is missing.
-exit /b 1
-
-:missing_spec
-echo Build failed: CRK_Clicker.spec is missing.
-exit /b 1
-
-:missing_dist_asset
-echo Build failed: a PNG template was not copied to dist.
-exit /b 1
-
-:error
-echo Build failed.
-exit /b 1
-
-:end
+echo.
+echo Gotovo: dist\CRK_Clicker.exe (картинки уже внутри)
 pause

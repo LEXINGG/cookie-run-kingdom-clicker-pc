@@ -68,6 +68,35 @@ BASE_DIR = os.path.dirname(
     else os.path.abspath(__file__)
 )
 
+# Картинки ищутся сначала рядом с программой (можно подменить свои),
+# потом внутри exe (они вшиты при сборке).
+RESOURCE_DIRS = [BASE_DIR]
+
+if getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None):
+    RESOURCE_DIRS.append(sys._MEIPASS)
+
+
+def resource_path(name):
+    """Полный путь к картинке: рядом с программой или внутри exe."""
+    for d in RESOURCE_DIRS:
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            return p
+
+    return os.path.join(BASE_DIR, name)
+
+
+def resource_glob(pattern):
+    """Все картинки по маске из обоих мест (одноимённые: приоритет у внешних)."""
+    found = {}
+
+    for d in reversed(RESOURCE_DIRS):
+        for p in glob.glob(os.path.join(d, pattern)):
+            found[os.path.basename(p)] = p
+
+    return [found[k] for k in sorted(found)]
+
+
 THRESHOLD = 0.80
 
 # Масштаб подбирается автоматически (окно или полный экран, любое разрешение).
@@ -262,7 +291,7 @@ def load_templates(paths):
     for p in paths:
 
         img = cv2.imread(
-            p if os.path.isabs(p) else os.path.join(BASE_DIR, p),
+            p if os.path.isabs(p) else resource_path(p),
             cv2.IMREAD_GRAYSCALE
         )
 
@@ -465,9 +494,7 @@ def make_ctx():
         t for _, t in load_templates([ARROW_TPL, ARROW_MASK, ARROW_FILL])
     )
 
-    stage_files = sorted(
-        glob.glob(os.path.join(BASE_DIR, STAGE_GLOB))
-    )
+    stage_files = resource_glob(STAGE_GLOB)
 
     return {
         "tpls": tpls,
