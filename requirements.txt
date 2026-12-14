@@ -3,4 +3,5 @@ numpy
 mss
 pyautogui
 pywin32
+rapidocr-onnxruntime
 pyinstaller

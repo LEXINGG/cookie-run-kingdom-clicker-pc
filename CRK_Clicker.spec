@@ -1,12 +1,21 @@
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_dynamic_libs
+from PyInstaller.utils.hooks import collect_all
+
+datas = [('arrow.png', '.'), ('arrow_fill.png', '.'), ('arrow_mask.png', '.'), ('battle.png', '.'), ('clear.png', '.'), ('defeat.png', '.'), ('next_stage.png', '.'), ('ok!.png', '.'), ('ready.png', '.'), ('stage_3-1.png', '.'), ('stage_pad.png', '.'), ('to_episode.png', '.'), ('victory.png', '.')]
+binaries = []
+hiddenimports = []
+binaries += collect_dynamic_libs('onnxruntime')
+tmp_ret = collect_all('rapidocr_onnxruntime')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 
 a = Analysis(
     ['crk_gui.py'],
     pathex=[],
-    binaries=[],
-    datas=[('arrow.png', '.'), ('arrow_fill.png', '.'), ('arrow_mask.png', '.'), ('battle.png', '.'), ('clear.png', '.'), ('defeat.png', '.'), ('next_stage.png', '.'), ('ok.png', '.'), ('ready.png', '.'), ('stage_3-1.png', '.'), ('stage_pad.png', '.'), ('to_episode.png', '.'), ('victory.png', '.')],
-    hiddenimports=[],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

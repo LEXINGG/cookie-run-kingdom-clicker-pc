@@ -11,6 +11,7 @@ import ctypes
 import glob
 import math
 import os
+import re
 import sys
 import time
 
@@ -416,9 +417,10 @@ def _arrow_white(img, center, s, fill):
     return float(img[ya:ya + h, xa:xa + w][f].mean())
 
 
-def find_arrow(screen, ctx):
-    """Ищет БЕЛУЮ светящуюся стрелку на следующий эпизод (любое направление).
-    Серая стрелка назад (на прошлый эпизод) игнорируется."""
+def find_arrow(screen, ctx, need_white=True):
+    """Ищет стрелку эпизода (любое направление).
+    need_white=True: только яркая (запасной способ без OCR);
+    need_white=False: любая, какую-то из двух (куда жать, решает OCR)."""
 
     key = "arrow"
     small = _small(screen)
@@ -467,10 +469,197 @@ def find_arrow(screen, ctx):
     white = _arrow_white(screen, result[1], result[2], best[2][2]) if result[1] else 0.0
     LAST[key] = (result[0], white)
 
-    if result[0] >= ARROW_SCORE and white >= ARROW_WHITE:
+    if result[0] >= ARROW_SCORE and (not need_white or white >= ARROW_WHITE):
         return result[0], result[1]
 
     return 0.0, None
+
+
+# ------------------------------------------------------------
+# OCR: читаем номер эпизода в подписях "To Episode N"
+# Стрелки вперёд и назад выглядят одинаково (переливаются), поэтому
+# жмём ту, где номер больше (или равен текущий эпизод + 1).
+# ------------------------------------------------------------
+
+OCR_INTERVAL = 2.5      # OCR кадра не чаще, чем раз в столько секунд
+STAGE_TRIES = 3         # сколько раз жать метку N-1 в одном эпизоде
+STAGE_RETRY_SECONDS = 20
+STAGE_CLICK_UP = 1.2    # клик на площадку над меткой: высота строки * это число
+STAGE_NAME = "stage_ocr"
+OCR_MAX_WIDTH = 1280    # кадр для OCR уменьшается до этой ширины
+
+_ocr = {"engine": None, "failed": False, "time": 0.0}
+
+
+def get_ocr():
+    if _ocr["engine"] is None and not _ocr["failed"]:
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            _ocr["engine"] = RapidOCR()
+        except Exception as e:
+            print(f"OCR недоступен ({e}): стрелки различаю по яркости")
+            _ocr["failed"] = True
+
+    return _ocr["engine"]
+
+
+def read_episode_texts(gray):
+    """Возвращает (подписи "To Episode N", текущий эпизод или None, метки уровней N-1)."""
+    eng = get_ocr()
+
+    if eng is None:
+        return None
+
+    w = gray.shape[1]
+    f = min(1.0, OCR_MAX_WIDTH / w)
+    img = gray
+
+    if f < 1.0:
+        img = cv2.resize(gray, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+
+    res, _ = eng(cv2.cvtColor(img, cv2.COLOR_GRAY2BGR))
+
+    labels, stages, current = [], [], None
+
+    for box, text, _conf in (res or []):
+
+        xs = [p[0] for p in box]
+        ys = [p[1] for p in box]
+        rect = (min(xs) / f, min(ys) / f, max(xs) / f, max(ys) / f)
+
+        m = re.search(r"to\s*episode\s*(\d+)", text, re.I)
+
+        if m:
+            labels.append({"n": int(m.group(1)), "box": rect})
+            continue
+
+        m = re.match(r"\s*episode\s*(\d+)", text, re.I)
+
+        if m:
+            current = int(m.group(1))
+            continue
+
+        # метка уровня "3-1 Название" (тире бывает прочитано как "=")
+        m = re.match(r"\s*(\d{1,2})\s*[-\u2013\u2014\u2212=]\s*(\d{1,3})(?!\d)", text)
+
+        if m and int(m.group(2)) == 1:
+            stages.append({"ep": int(m.group(1)), "box": rect})
+
+    return labels, current, stages
+
+
+def choose_forward(labels, current, ctx):
+    """Выбирает подпись следующего эпизода."""
+
+    if current is not None:
+        ctx["episode"] = current
+
+    cur = ctx.get("episode")
+
+    if cur is not None:
+        for lab in labels:
+            if lab["n"] == cur + 1:
+                return lab
+
+    if len(labels) >= 2:
+        return max(labels, key=lambda lab: lab["n"])
+
+    return None
+
+
+def locate_arrow(gray, ctx, box):
+    """Находит стрелку рядом с подписью; если не нашли, клик по самой подписи."""
+
+    x0, y0, x1, y1 = box
+    h = max(y1 - y0, 1.0)
+
+    rx0 = int(max(0, x0 - 3 * h))
+    rx1 = int(min(gray.shape[1], x1 + 3 * h))
+    ry0 = int(max(0, y0 - 1.5 * h))
+    ry1 = int(min(gray.shape[0], y1 + 1.5 * h))
+
+    roi = gray[ry0:ry1, rx0:rx1]
+    base_h = ctx["arrows"][0][0].shape[0]
+
+    best = (0.0, None)
+
+    for s in SCALES:
+
+        if not (1.2 * h <= base_h * s <= 4.0 * h):
+            continue
+
+        for parts in ctx["arrows"]:
+            r = _arrow_match(roi, parts, s)
+
+            if r and r[0] > best[0]:
+                best = (r[0], (r[1][0] + rx0, r[1][1] + ry0))
+
+    if best[0] >= 0.6:
+        return best
+
+    return 0.0, (int((x0 + x1) / 2), int((y0 + y1) / 2))
+
+
+def choose_stage(stages, ctx):
+    """Метка первого уровня эпизода (N-1), на которую ещё не нажимали слишком много раз."""
+    cur = ctx.get("episode")
+    tries = ctx.setdefault("stage_tries", {})
+
+    for st in stages:
+
+        if cur is not None and st["ep"] != cur:
+            continue
+
+        n, last = tries.get(st["ep"], (0, 0.0))
+
+        if n >= STAGE_TRIES or time.time() - last < STAGE_RETRY_SECONDS:
+            continue
+
+        return st
+
+    return None
+
+
+def scan_map(gray, ctx):
+    """OCR карты раз в OCR_INTERVAL секунд.
+    Возвращает цель (имя, балл, (x, y)) или None."""
+
+    now = time.time()
+
+    if now - _ocr["time"] < OCR_INTERVAL:
+        return None
+
+    _ocr["time"] = now
+
+    texts = read_episode_texts(gray)
+
+    if texts is None:
+        return None
+
+    labels, current, stages = texts
+
+    if current is not None:
+        ctx["episode"] = current
+
+    # 1) эпизод пройден: жмём стрелку на следующий
+    lab = choose_forward(labels, current, ctx)
+
+    if lab is not None:
+        score, center = locate_arrow(gray, ctx, lab["box"])
+        ctx["pending_episode"] = lab["n"]
+        return EPISODE_TPL, max(score, 0.01), center
+
+    # 2) новый эпизод: жмём площадку первого уровня N-1 (цвет площадки неважен)
+    st = choose_stage(stages, ctx)
+
+    if st is not None:
+        x0, y0, x1, y1 = st["box"]
+        h = max(y1 - y0, 1.0)
+        point = (int((x0 + x1) / 2), int(max(0, y0 - STAGE_CLICK_UP * h)))
+        ctx["pending_stage_ep"] = st["ep"]
+        return STAGE_NAME, 0.01, point
+
+    return None
 
 
 # ============================================================
@@ -699,15 +888,21 @@ def decide(gray, ctx):
     # EPISODE ARROW
     # --------------------------------------------------------
 
-    score, center = find_arrow(gray, ctx)
+    if get_ocr() is not None:
 
-    if center:
+        # карта: OCR читает подписи (номер эпизода и метку N-1)
+        target = scan_map(gray, ctx)
 
-        return "other", (
-            EPISODE_TPL,
-            score,
-            center
-        )
+        if target:
+            return "other", target
+
+    else:
+
+        # запасной вариант без OCR: яркая стрелка
+        score, center = find_arrow(gray, ctx)
+
+        if center:
+            return "other", (EPISODE_TPL, score, center)
 
     return "other", None
 
@@ -730,7 +925,17 @@ def record_click(ctx, name):
         ctx["ok_match_count"] = 0
         ctx["ok_last_center"] = None
 
+    elif name == STAGE_NAME:
+
+        tries = ctx.setdefault("stage_tries", {})
+        ep = ctx.get("pending_stage_ep")
+        n, _ = tries.get(ep, (0, 0.0))
+        tries[ep] = (n + 1, time.time())
+
     elif name == EPISODE_TPL:
+
+        if ctx.get("pending_episode") is not None:
+            ctx["episode"] = ctx["pending_episode"]
 
         # Новый эпизод: снова разрешаем поиск OK.
         ctx["ok_clicked"] = False
