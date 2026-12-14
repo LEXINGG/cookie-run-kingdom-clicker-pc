@@ -32,9 +32,13 @@ except Exception:
 
 WINDOW_TITLE = "CookieRun"   # часть названия окна игры
 BATTLE_TPL = "battle.png"        # кнопка BATTLE! (кликаем всегда, когда видна)
-NEXT_TPL = "next_stage.png"      # кнопка Next Stage (кликаем только после VICTORY)
+NEXT_TPL = "next_stage.png"      # кнопка Next Stage
 VICTORY_TPL = "victory.png"      # надпись VICTORY = бой закончен
 VICTORY_THRESHOLD = 0.70
+CLEAR_TPL = "clear.png"          # экран завершения этапа/эпизода
+OK_TPL = "ok!.png"               # необязательная кнопка после финального CLEAR
+CLEAR_NEXT_STAGE_GRACE = 1.5
+OK_SEARCH_TIMEOUT = 2.0          # ограниченное ожидание кнопки OK
 READY_TPL = "ready.png"          # кнопка Ready! в окне уровня
 DEFEAT_TPL = "defeat.png"        # надпись DEFEAT = поражение, скрипт замирает
 DEFEAT_THRESHOLD = 0.70
@@ -46,6 +50,7 @@ STAGE_THRESHOLD = 0.85           # метки уровней (выше, чтоб
 
 # папка, где лежат картинки (рядом с exe или со скриптом)
 BASE_DIR = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
+RESOURCE_DIR = getattr(sys, "_MEIPASS", BASE_DIR)
 THRESHOLD = 0.80
 SCALES = [0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.4]
 CHECK_DELAY = 0.3
@@ -139,10 +144,14 @@ def click(hwnd, x, y):
 def load_templates(paths):
     out = []
     for p in paths:
-        img = cv2.imread(p if os.path.isabs(p) else os.path.join(BASE_DIR, p), cv2.IMREAD_GRAYSCALE)
+        candidates = [p] if os.path.isabs(p) else [
+            os.path.join(directory, p) for directory in dict.fromkeys((BASE_DIR, RESOURCE_DIR))
+        ]
+        path = next((candidate for candidate in candidates if os.path.isfile(candidate)), candidates[0])
+        img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
         if img is None:
-            raise FileNotFoundError(f"Не найден шаблон: {p}")
-        out.append((p, img))
+            raise FileNotFoundError(f"Не найден шаблон: {path}")
+        out.append((os.path.basename(p), img))
     return out
 
 
@@ -161,32 +170,84 @@ def find_best(screen, tpl):
 
 
 def make_ctx():
-    tpls = dict(load_templates([BATTLE_TPL, NEXT_TPL, VICTORY_TPL, DEFEAT_TPL, EPISODE_TPL, READY_TPL]))
-    stage_files = sorted(glob.glob(os.path.join(BASE_DIR, STAGE_GLOB)))
+    tpls = dict(load_templates([
+        BATTLE_TPL, NEXT_TPL, VICTORY_TPL, CLEAR_TPL, OK_TPL, DEFEAT_TPL, EPISODE_TPL, READY_TPL,
+    ]))
+    stage_files = []
+    seen_stages = set()
+    for directory in dict.fromkeys((BASE_DIR, RESOURCE_DIR)):
+        for path in sorted(glob.glob(os.path.join(directory, STAGE_GLOB))):
+            name = os.path.basename(path)
+            if name not in seen_stages:
+                stage_files.append(path)
+                seen_stages.add(name)
     return {
         "tpls": tpls,
         "stages": load_templates(stage_files),
         "flip": cv2.flip(tpls[EPISODE_TPL], 1),
+        "clear_started_at": None,
+        "ok_search_deadline": None,
+        "episode_ok_attempted": False,
+        "skip_clear": False,
     }
 
 
-def decide(gray, ctx):
-    """Возвращает (состояние, цель). Состояние: defeat / victory / other.
+def decide(gray, ctx, now=None):
+    """Возвращает (состояние, цель). Состояние: defeat / victory / clear / other.
     Цель: (имя, балл, (x, y)) или None."""
+    now = time.monotonic() if now is None else now
     tpls = ctx["tpls"]
 
     d_score, _ = find_best(gray, tpls[DEFEAT_TPL])
     if d_score >= DEFEAT_THRESHOLD:
         return "defeat", None  # поражение: ничего не делаем
 
+    clear_score, _ = find_best(gray, tpls[CLEAR_TPL])
+    clear_visible = clear_score >= THRESHOLD
+    if ctx["skip_clear"] and not clear_visible:
+        ctx["skip_clear"] = False
+
+    if clear_visible and ctx["episode_ok_attempted"]:
+        ctx["clear_started_at"] = None
+        ctx["ok_search_deadline"] = None
+
+    if clear_visible and not ctx["skip_clear"]:
+        next_score, next_center = find_best(gray, tpls[NEXT_TPL])
+        if next_score >= THRESHOLD and next_center:
+            ctx["clear_started_at"] = None
+            ctx["ok_search_deadline"] = None
+            return "victory", (NEXT_TPL, next_score, next_center)
+
+        if not ctx["episode_ok_attempted"]:
+            if ctx["clear_started_at"] is None:
+                ctx["clear_started_at"] = now
+                return "clear", None
+
+            if now - ctx["clear_started_at"] < CLEAR_NEXT_STAGE_GRACE:
+                return "clear", None
+
+            if ctx["ok_search_deadline"] is None:
+                ctx["ok_search_deadline"] = now + OK_SEARCH_TIMEOUT
+            ok_score, ok_center = find_best(gray, tpls[OK_TPL])
+            if ok_score >= THRESHOLD and ok_center:
+                return "clear", (OK_TPL, ok_score, ok_center)
+            if now < ctx["ok_search_deadline"]:
+                return "clear", None
+            ctx["episode_ok_attempted"] = True
+            ctx["clear_started_at"] = None
+            ctx["ok_search_deadline"] = None
+    elif not clear_visible:
+        ctx["clear_started_at"] = None
+        ctx["ok_search_deadline"] = None
+
     v_score, _ = find_best(gray, tpls[VICTORY_TPL])
     if v_score >= VICTORY_THRESHOLD:
         score, center = find_best(gray, tpls[NEXT_TPL])
         if score >= THRESHOLD and center:
             return "victory", (NEXT_TPL, score, center)
-        # кнопки ещё нет: тап по пустому месту, чтобы пропустить награды
-        h, w = gray.shape
-        return "victory", ("tap", 0.0, (int(w * TAP_SPOT[0]), int(h * TAP_SPOT[1])))
+        if not ctx["episode_ok_attempted"]:
+            h, w = gray.shape
+            return "victory", ("tap", 0.0, (int(w * TAP_SPOT[0]), int(h * TAP_SPOT[1])))
 
     score, center = find_best(gray, tpls[BATTLE_TPL])
     if score >= THRESHOLD and center:
@@ -211,6 +272,24 @@ def decide(gray, ctx):
     return "other", None
 
 
+def record_click(ctx, name):
+    """Запоминает клики, влияющие на обработку CLEAR и границы эпизода."""
+    if name == NEXT_TPL:
+        ctx["skip_clear"] = True
+        ctx["clear_started_at"] = None
+        ctx["ok_search_deadline"] = None
+    elif name == OK_TPL:
+        ctx["episode_ok_attempted"] = True
+        ctx["skip_clear"] = True
+        ctx["clear_started_at"] = None
+        ctx["ok_search_deadline"] = None
+    elif name == EPISODE_TPL:
+        ctx["episode_ok_attempted"] = False
+        ctx["skip_clear"] = False
+        ctx["clear_started_at"] = None
+        ctx["ok_search_deadline"] = None
+
+
 def main():
     ctx = make_ctx()
     Maker = getattr(mss, "MSS", None) or mss.mss
@@ -228,6 +307,7 @@ def main():
                 name, score, center = target
                 print(f"{name}: {score:.2f} -> клик {center}")
                 click(hwnd, *center)
+                record_click(ctx, name)
                 time.sleep(CLICK_COOLDOWN)
             else:
                 time.sleep(CHECK_DELAY)

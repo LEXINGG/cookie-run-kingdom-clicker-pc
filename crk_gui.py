@@ -14,7 +14,12 @@ import mss
 
 import clicker as c
 
-STATE_TEXT = {"defeat": "поражение (жду)", "victory": "победа", "other": "бой / меню / карта"}
+STATE_TEXT = {
+    "defeat": "поражение (жду)",
+    "victory": "победа",
+    "clear": "CLEAR / проверка OK",
+    "other": "бой / меню / карта",
+}
 
 
 class Bot(threading.Thread):
@@ -49,6 +54,7 @@ class Bot(threading.Thread):
                         name, score, center = target
                         self.log(f"{name} ({score:.2f}) -> клик {center}")
                         c.click(hwnd, *center)
+                        c.record_click(ctx, name)
                         self.stop_evt.wait(c.CLICK_COOLDOWN)
                     else:
                         self.stop_evt.wait(c.CHECK_DELAY)
