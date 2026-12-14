@@ -36,7 +36,7 @@ except Exception:
 
 
 # ============================================================
-# SETTINGS — ORIGINAL CLAUDE VALUES
+# SETTINGS
 # ============================================================
 
 WINDOW_TITLE = "CookieRun"
@@ -54,8 +54,13 @@ DEFEAT_THRESHOLD = 0.70
 EPISODE_TPL = "to_episode.png"
 STAGE_GLOB = "stage_*.png"
 
+ARROW_TPL = "arrow.png"           # стрелка эпизода (форма с обводкой)
+ARROW_MASK = "arrow_mask.png"     # маска: только стрелка, без фона
+ARROW_FILL = "arrow_fill.png"     # белая заливка стрелки (для проверки яркости)
+ARROW_SCORE = 0.75                # минимальное совпадение формы
+ARROW_WHITE = 238                 # вперёд = яркая белая стрелка, назад = серая (около 220)
 MAP_THRESHOLD = 0.75
-STAGE_THRESHOLD = 0.85
+STAGE_THRESHOLD = 0.90
 
 BASE_DIR = os.path.dirname(
     sys.executable
@@ -85,6 +90,8 @@ CAPTURE_MODE = "printwindow"
 
 # Дополнительная кнопка OK
 OK_CONFIRM_FRAMES = 2
+OK_RETRY_SECONDS = 3      # если окно OK всё ещё на экране через столько секунд -> жмём ещё раз
+OK_MAX_RETRIES = 4
 OK_POSITION_TOLERANCE = 35
 
 
@@ -354,6 +361,89 @@ def find_best(screen, tpl):
     return result
 
 
+def _arrow_match(img, parts, s):
+    t = cv2.resize(parts[0], None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+    m = cv2.resize(parts[1], None, fx=s, fy=s, interpolation=cv2.INTER_NEAREST)
+    th, tw = t.shape
+
+    if th < 12 or tw < 12 or th >= img.shape[0] or tw >= img.shape[1]:
+        return None
+
+    res = cv2.matchTemplate(img, t, cv2.TM_CCOEFF_NORMED, mask=m)
+    res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+    _, score, _, loc = cv2.minMaxLoc(res)
+
+    return float(score), (loc[0] + tw // 2, loc[1] + th // 2)
+
+
+def _arrow_white(img, center, s, fill):
+    f = cv2.resize(fill, None, fx=s, fy=s, interpolation=cv2.INTER_NEAREST) > 0
+    h, w = f.shape
+    xa, ya = center[0] - w // 2, center[1] - h // 2
+
+    if xa < 0 or ya < 0 or ya + h > img.shape[0] or xa + w > img.shape[1]:
+        return 0.0
+
+    return float(img[ya:ya + h, xa:xa + w][f].mean())
+
+
+def find_arrow(screen, ctx):
+    """Ищет БЕЛУЮ светящуюся стрелку на следующий эпизод (любое направление).
+    Серая стрелка назад (на прошлый эпизод) игнорируется."""
+
+    key = "arrow"
+    small = _small(screen)
+    known = _known.get(key)
+
+    if known:
+        scales = [known * 0.97, known, known * 1.03]
+        n_new = 2
+    else:
+        scales = []
+        n_new = SCALES_PER_FRAME
+
+    if key not in _cursor:
+        g = screen.shape[1] / REF_WIDTH
+        nearest = min(range(len(SCALES)), key=lambda j: abs(SCALES[j] - g))
+        _cursor[key] = (nearest - SCALES_PER_FRAME // 2) % len(SCALES)
+
+    i = _cursor[key]
+    scales += [SCALES[(i + k) % len(SCALES)] for k in range(n_new)]
+    _cursor[key] = (i + n_new) % len(SCALES)
+
+    best = (0.0, None, None)
+
+    for s in scales:
+        for parts in ctx["arrows"]:
+            r = _arrow_match(small, parts, s * PRE)
+
+            if r and r[0] > best[0]:
+                best = (r[0], s, parts)
+
+    if best[1] is None or best[0] < 0.5:
+        LAST[key] = (0.0, None)
+        return 0.0, None
+
+    result = (0.0, None, 0.0)
+
+    for f in (0.985, 1.0, 1.015):
+        r = _arrow_match(screen, best[2], best[1] * f)
+
+        if r and r[0] > result[0]:
+            result = (r[0], r[1], best[1] * f)
+
+    if result[0] >= 0.7:
+        _known[key] = result[2]
+
+    white = _arrow_white(screen, result[1], result[2], best[2][2]) if result[1] else 0.0
+    LAST[key] = (result[0], white)
+
+    if result[0] >= ARROW_SCORE and white >= ARROW_WHITE:
+        return result[0], result[1]
+
+    return 0.0, None
+
+
 # ============================================================
 # CONTEXT
 # ============================================================
@@ -366,10 +456,13 @@ def make_ctx():
             NEXT_TPL,
             VICTORY_TPL,
             DEFEAT_TPL,
-            EPISODE_TPL,
             READY_TPL,
             OK_TPL
         ])
+    )
+
+    arrow, mask, fill = (
+        t for _, t in load_templates([ARROW_TPL, ARROW_MASK, ARROW_FILL])
     )
 
     stage_files = sorted(
@@ -379,12 +472,19 @@ def make_ctx():
     return {
         "tpls": tpls,
         "stages": load_templates(stage_files),
-        "flip": cv2.flip(tpls[EPISODE_TPL], 1),
+        # стрелки "<" и ">" : (картинка, маска, заливка)
+        "arrows": [
+            (arrow, mask, fill),
+            (cv2.flip(arrow, 1), cv2.flip(mask, 1), cv2.flip(fill, 1)),
+        ],
 
         # Только для дополнительной кнопки OK
         "ok_clicked": False,
         "ok_match_count": 0,
-        "ok_last_center": None
+        "ok_last_center": None,
+        "ok_click_time": 0.0,
+        "ok_retries": 0,
+        "ok_dismissed": True
     }
 
 
@@ -398,13 +498,12 @@ def decide(gray, ctx):
         defeat / victory / clear / other
         target: (имя, балл, координаты) или None.
 
-    Основная логика сохранена из оригинального Claude-кода.
     """
 
     tpls = ctx["tpls"]
 
     # --------------------------------------------------------
-    # DEFEAT — original
+    # DEFEAT
     # --------------------------------------------------------
 
     d_score, _ = find_best(
@@ -456,8 +555,34 @@ def decide(gray, ctx):
             ctx["ok_match_count"] = 0
             ctx["ok_last_center"] = None
 
+    elif not ctx["ok_dismissed"]:
+
+        # OK уже нажимали: проверяем, что окно закрылось
+        ok_score, ok_center = find_best(
+            gray,
+            tpls[OK_TPL]
+        )
+
+        if ok_score >= THRESHOLD and ok_center:
+
+            if (
+                time.time() - ctx["ok_click_time"] >= OK_RETRY_SECONDS
+                and ctx["ok_retries"] < OK_MAX_RETRIES
+            ):
+                ctx["ok_retries"] += 1
+
+                return "clear", (
+                    OK_TPL,
+                    ok_score,
+                    ok_center
+                )
+
+        else:
+            # окно пропало -> клик сработал
+            ctx["ok_dismissed"] = True
+
     # --------------------------------------------------------
-    # VICTORY — ORIGINAL, UNCHANGED
+    # VICTORY
     # --------------------------------------------------------
 
     v_score, _ = find_best(
@@ -480,7 +605,7 @@ def decide(gray, ctx):
                 center
             )
 
-        # Original TAP_SPOT behavior.
+        # Кнопки ещё нет: тап по пустому месту (TAP_SPOT).
         h, w = gray.shape
 
         return "victory", (
@@ -493,7 +618,7 @@ def decide(gray, ctx):
         )
 
     # --------------------------------------------------------
-    # BATTLE — ORIGINAL
+    # BATTLE
     # --------------------------------------------------------
 
     score, center = find_best(
@@ -509,7 +634,7 @@ def decide(gray, ctx):
         )
 
     # --------------------------------------------------------
-    # READY — ORIGINAL
+    # READY
     # --------------------------------------------------------
 
     score, center = find_best(
@@ -525,7 +650,7 @@ def decide(gray, ctx):
         )
 
     # --------------------------------------------------------
-    # STAGE MARKERS — ORIGINAL
+    # STAGE MARKERS
     # --------------------------------------------------------
 
     for name, tpl in ctx["stages"]:
@@ -544,28 +669,16 @@ def decide(gray, ctx):
             )
 
     # --------------------------------------------------------
-    # EPISODE ARROW — ORIGINAL
+    # EPISODE ARROW
     # --------------------------------------------------------
 
-    fwd, center = find_best(
-        gray,
-        tpls[EPISODE_TPL]
-    )
+    score, center = find_arrow(gray, ctx)
 
-    back, _ = find_best(
-        gray,
-        ctx["flip"]
-    )
-
-    if (
-        fwd >= MAP_THRESHOLD
-        and center
-        and fwd > back + 0.05
-    ):
+    if center:
 
         return "other", (
             EPISODE_TPL,
-            fwd,
+            score,
             center
         )
 
@@ -581,7 +694,12 @@ def record_click(ctx, name):
 
     if name == OK_TPL:
 
+        if not ctx["ok_clicked"]:
+            ctx["ok_retries"] = 0
+
         ctx["ok_clicked"] = True
+        ctx["ok_click_time"] = time.time()
+        ctx["ok_dismissed"] = False
         ctx["ok_match_count"] = 0
         ctx["ok_last_center"] = None
 
@@ -613,8 +731,8 @@ def debug_scores(gray, ctx):
         f"victory={last(t[VICTORY_TPL]):.2f} "
         f"OK={last(t[OK_TPL]):.2f} "
         f"уровень={stage:.2f} "
-        f"вперёд={last(t[EPISODE_TPL]):.2f} "
-        f"назад={last(ctx['flip']):.2f} "
+        f"стрелка={LAST.get('arrow', (0.0, 0.0))[0]:.2f}"
+        f"(белизна {LAST.get('arrow', (0.0, 0.0))[1] or 0:.0f}) "
         f"яркость={gray.mean():.0f}"
     )
 
@@ -635,6 +753,7 @@ def main():
     )
 
     last_dbg = 0
+    last_save = 0
 
     with Maker() as sct:
 
@@ -654,6 +773,11 @@ def main():
                 grab(hwnd, sct),
                 cv2.COLOR_BGRA2GRAY
             )
+
+            if DEBUG and time.time() - last_save > 10:
+                # то, что реально видит скрипт (для проверки захвата)
+                last_save = time.time()
+                cv2.imwrite(os.path.join(BASE_DIR, "debug_frame.png"), gray)
 
             state, target = decide(
                 gray,
