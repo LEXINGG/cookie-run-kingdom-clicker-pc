@@ -43,6 +43,8 @@ except Exception:
 WINDOW_TITLE = "CookieRun"
 
 BATTLE_TPL = "battle.png"
+STORAGE_CHECKBOX_TPL = "storage_checkbox.png"
+STORAGE_START_TPL = "storage_start.png"
 NEXT_TPL = "next_stage.png"
 VICTORY_TPL = "victory.png"
 OK_TPL = "ok!.png"
@@ -674,6 +676,8 @@ def make_ctx():
     tpls = dict(
         load_templates([
             BATTLE_TPL,
+            STORAGE_CHECKBOX_TPL,
+            STORAGE_START_TPL,
             NEXT_TPL,
             VICTORY_TPL,
             DEFEAT_TPL,
@@ -704,7 +708,8 @@ def make_ctx():
         "ok_last_center": None,
         "ok_click_time": 0.0,
         "ok_retries": 0,
-        "ok_dismissed": True
+        "ok_dismissed": True,
+        "storage_checkbox_clicked": False
     }
 
 
@@ -858,6 +863,19 @@ def decide(gray, ctx):
     # --------------------------------------------------------
     # BATTLE
     # --------------------------------------------------------
+
+    # После BATTLE! иногда появляется предупреждение о заполненном хранилище.
+    # Сначала отмечаем чекбокс, затем нажимаем Start.
+    if not ctx["storage_checkbox_clicked"]:
+        score, center = find_best(gray, tpls[STORAGE_CHECKBOX_TPL])
+        if score >= THRESHOLD and center:
+            ctx["storage_checkbox_clicked"] = True
+            return "other", (STORAGE_CHECKBOX_TPL, score, center)
+
+    score, center = find_best(gray, tpls[STORAGE_START_TPL])
+    if score >= THRESHOLD and center:
+        ctx["storage_checkbox_clicked"] = False
+        return "other", (STORAGE_START_TPL, score, center)
 
     score, center = find_best(
         gray,
