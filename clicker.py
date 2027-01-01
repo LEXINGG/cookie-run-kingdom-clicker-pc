@@ -50,6 +50,7 @@ OK_TPL = "ok!.png"
 VICTORY_THRESHOLD = 0.70
 SKIP_TPL = "skip.png"             # кнопка пропуска заставки (справа вверху)
 SKIP_THRESHOLD = 0.88
+BATTLE_THRESHOLD = 0.70           # слово BATTLE! очень характерное, ложных срабатываний нет
 SKIP_ENABLED = True               # пропускать заставки и диалоги (в окошке есть галочка)
 READY_TPL = "ready.png"
 DEFEAT_TPL = "defeat.png"
@@ -104,9 +105,10 @@ def resource_glob(pattern):
 THRESHOLD = 0.80
 
 # Масштаб подбирается автоматически (окно или полный экран, любое разрешение).
-# Сетка масштабов для шаблонов: от 0.4x до 2.6x с шагом ~3.5%.
-SCALES = [round(float(x), 3) for x in np.geomspace(0.4, 2.6, 56)]
+# Сетка масштабов для шаблонов: от 0.25x до 2.6x с шагом ~3.5%.
+SCALES = [round(float(x), 3) for x in np.geomspace(0.25, 2.6, 68)]
 PRE = 0.5               # поиск идёт на картинке, уменьшенной вдвое (быстрее в 4 раза)
+PRE_MIN_WIDTH = 1500    # если окно уже, чем это, уменьшать нельзя: мелкие кнопки пропадут
 SCALES_PER_FRAME = 8    # сколько новых масштабов пробуем за кадр, пока шаблон не найден
 KEEP_SCORE = 0.78       # с какого балла запоминаем найденный масштаб
 REF_WIDTH = 1852        # ширина кадра, с которого вырезано большинство шаблонов
@@ -309,7 +311,7 @@ def load_templates(paths):
     return out
 
 
-_cache = {"src": None, "small": None, "shape": None}
+_cache = {"src": None, "small": None, "shape": None, "pre": PRE}
 _known = {}    # id(шаблона) -> масштаб, на котором он находился
 _cursor = {}   # id(шаблона) -> позиция в сетке масштабов
 LAST = {}      # id(шаблона) -> последний балл (для отладки)
@@ -321,8 +323,10 @@ def _small(screen):
         _cursor.clear()
         _cache["shape"] = screen.shape
     if _cache["src"] is not screen:
-        _cache["small"] = cv2.resize(
-            screen, None, fx=PRE, fy=PRE, interpolation=cv2.INTER_AREA
+        pre = PRE if screen.shape[1] >= PRE_MIN_WIDTH else 1.0
+        _cache["pre"] = pre
+        _cache["small"] = screen if pre == 1.0 else cv2.resize(
+            screen, None, fx=pre, fy=pre, interpolation=cv2.INTER_AREA
         )
         _cache["src"] = screen
     return _cache["small"]
@@ -332,7 +336,7 @@ def _match(img, tpl, s):
     t = cv2.resize(tpl, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
     th, tw = t.shape
 
-    if th < 10 or tw < 10 or th >= img.shape[0] or tw >= img.shape[1]:
+    if th < 8 or tw < 8 or th >= img.shape[0] or tw >= img.shape[1]:
         return None
 
     res = cv2.matchTemplate(img, t, cv2.TM_CCOEFF_NORMED)
@@ -370,7 +374,7 @@ def find_best(screen, tpl):
     best_s, best_score = None, 0.0
 
     for s in scales:
-        r = _match(small, tpl, s * PRE)
+        r = _match(small, tpl, s * _cache["pre"])
 
         if r and r[0] > best_score:
             best_score, best_s = r[0], s
@@ -449,7 +453,7 @@ def find_arrow(screen, ctx, need_white=True):
 
     for s in scales:
         for parts in ctx["arrows"]:
-            r = _arrow_match(small, parts, s * PRE)
+            r = _arrow_match(small, parts, s * _cache["pre"])
 
             if r and r[0] > best[0]:
                 best = (r[0], s, parts)
@@ -864,7 +868,7 @@ def decide(gray, ctx):
         tpls[BATTLE_TPL]
     )
 
-    if score >= THRESHOLD and center:
+    if score >= BATTLE_THRESHOLD and center:
         return "other", (
             BATTLE_TPL,
             score,

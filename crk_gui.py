@@ -3,6 +3,7 @@ CRK Clicker: мини-приложение со Start/Stop и статусом �
 Вся логика берётся из clicker.py (он должен лежать рядом).
 Сборка в exe: build_exe.bat
 """
+import os
 import queue
 import threading
 import time
@@ -17,11 +18,25 @@ import clicker as c
 STATE_TEXT = {"defeat": "поражение (жду)", "victory": "победа", "clear": "эпизод пройден (OK)", "cutscene": "заставка (пропуск)", "other": "бой / меню / карта"}
 
 
+def short_scores(ctx):
+    """Последние баллы совпадения основных кнопок (для лога)."""
+    t = ctx["tpls"]
+
+    def last(key):
+        return c.LAST.get(id(t[key]), (0.0, None))[0]
+
+    return (
+        f"battle={last(c.BATTLE_TPL):.2f} ready={last(c.READY_TPL):.2f} "
+        f"next={last(c.NEXT_TPL):.2f} win={last(c.VICTORY_TPL):.2f}"
+    )
+
+
 class Bot(threading.Thread):
     def __init__(self, out_q):
         super().__init__(daemon=True)
         self.out = out_q
         self.stop_evt = threading.Event()
+        self.last_dbg = 0.0
 
     def log(self, msg):
         self.out.put(("log", msg))
@@ -35,24 +50,38 @@ class Bot(threading.Thread):
             return
         Maker = getattr(mss, "MSS", None) or mss.mss
         self.log("Запущено")
+        last_err = ("", 0.0)
         try:
             with Maker() as sct:
                 while not self.stop_evt.is_set():
-                    hwnd = c.find_hwnd()
-                    if hwnd is None:
+                    try:
+                        hwnd = c.find_hwnd()
+                        if hwnd is None:
+                            self.stop_evt.wait(1.0)
+                            continue
+                        gray = cv2.cvtColor(c.grab(hwnd, sct), cv2.COLOR_BGRA2GRAY)
+                        state, target = c.decide(gray, ctx)
+                        self.out.put(("state", state))
+                        if target:
+                            name, score, center = target
+                            self.log(f"{name} ({score:.2f}) -> клик {center}")
+                            c.click(hwnd, *center)
+                            c.record_click(ctx, name)
+                            self.stop_evt.wait(c.CLICK_COOLDOWN)
+                        else:
+                            if time.time() - self.last_dbg > 6:
+                                self.last_dbg = time.time()
+                                self.log("ничего не нашёл: " + short_scores(ctx))
+                                # что именно видит бот (для проверки захвата)
+                                cv2.imwrite(os.path.join(c.BASE_DIR, "debug_frame.png"), gray)
+                            self.stop_evt.wait(c.CHECK_DELAY)
+                    except Exception as e:
+                        # одна ошибка (окно закрылось, сбой захвата) не должна останавливать бота
+                        msg = f"{type(e).__name__}: {e}"
+                        if msg != last_err[0] or time.time() - last_err[1] > 10:
+                            self.log("Ошибка, продолжаю: " + msg)
+                            last_err = (msg, time.time())
                         self.stop_evt.wait(1.0)
-                        continue
-                    gray = cv2.cvtColor(c.grab(hwnd, sct), cv2.COLOR_BGRA2GRAY)
-                    state, target = c.decide(gray, ctx)
-                    self.out.put(("state", state))
-                    if target:
-                        name, score, center = target
-                        self.log(f"{name} ({score:.2f}) -> клик {center}")
-                        c.click(hwnd, *center)
-                        c.record_click(ctx, name)
-                        self.stop_evt.wait(c.CLICK_COOLDOWN)
-                    else:
-                        self.stop_evt.wait(c.CHECK_DELAY)
         except Exception as e:
             self.log(f"Ошибка: {e}")
         self.log("Остановлено")
